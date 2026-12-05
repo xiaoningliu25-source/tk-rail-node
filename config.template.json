@@ -1,0 +1,13 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {
+      "listen": "0.0.0.0",
+      "port": __PORT__,
+      "protocol": "vless",
+      "settings": {"clients": [{"id": "__UUID__"}], "decryption": "none"},
+      "streamSettings": {"network": "ws", "wsSettings": {"path": "/tk-rail"}}
+    }
+  ],
+  "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+}
