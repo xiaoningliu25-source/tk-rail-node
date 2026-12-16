@@ -35,11 +35,11 @@ const args = process.argv.slice(2).filter(a => !a.startsWith('--'));
 const flags = new Set(process.argv.slice(2).filter(a => a.startsWith('--')));
 const countries = args.length ? args : ['hk', 'jp', 'us'];
 const FINALIZE = flags.has('--finalize');
-const PASS_TARGET = Number(process.env.PASS_TARGET || 3);
+const PASS_TARGET = Number(process.env.PASS_TARGET || 2);
 const MAX_TEST = {
-  hk: Number(process.env.MAX_TEST_HK || 45),
+  hk: Number(process.env.MAX_TEST_HK || 30),
   jp: Number(process.env.MAX_TEST_JP || 28),
-  us: Number(process.env.MAX_TEST_US || 55),
+  us: Number(process.env.MAX_TEST_US || 30),
 };
 const FINAL_WAIT_MS = Number(process.env.FINAL_WAIT_MS || 600000);
 
@@ -83,7 +83,7 @@ function proxyArgs(pcr, timeoutSec) {
     '--proxy-user', `${pcr.auth_token}:`];
 }
 
-async function egressIp(pcr, timeoutSec = 22) {
+async function egressIp(pcr, timeoutSec = 14) {
   const out = await curl([...proxyArgs(pcr, timeoutSec), 'https://api.ipify.org?format=json'], timeoutSec);
   if (!out) return null;
   try { return JSON.parse(out).ip || null; } catch { return null; }
@@ -329,8 +329,8 @@ async function screenCountry(cc) {
 
     try {
       // egress read #1 (allow a retry for warm-up)
-      let ip = await egressIp(pcr, 22);
-      if (!ip) ip = await egressIp(pcr, 18);
+      let ip = await egressIp(pcr, 14);
+      if (!ip) ip = await egressIp(pcr, 10);
       if (!ip) {
         rec.verdict = 'no_egress';
         log(`[${ccUp} ${testedCount}/${MAX_TEST[cc]}] no_egress ${c.city}`);
@@ -352,7 +352,7 @@ async function screenCountry(cc) {
           let stable = true;
           for (let i = 0; i < 2; i++) {
             await sleep(1500);
-            const ip2 = await egressIp(pcr, 18);
+            const ip2 = await egressIp(pcr, 14);
             rec.reads.push(ip2);
             if (ip2 !== ip) { stable = false; break; }
           }
@@ -437,7 +437,7 @@ async function finalizeCountry(cc, passers) {
   }
   const pcr = r.proxy_config_result;
   const clientId = r.client_id;
-  const ip = await egressIp(pcr, 25);
+  const ip = await egressIp(pcr, 20);
   if (ip !== w.ip) {
     log(`[${ccUp}] FINALIZE ip mismatch got=${ip} want=${w.ip} — removing`);
     await api(key, '/network/remove-client', { client_id: clientId });
@@ -445,12 +445,12 @@ async function finalizeCountry(cc, passers) {
   }
   // 3/3 immediate
   const reads1 = [ip];
-  for (let i = 0; i < 2; i++) { await sleep(1200); reads1.push(await egressIp(pcr, 18)); }
+  for (let i = 0; i < 2; i++) { await sleep(1200); reads1.push(await egressIp(pcr, 15)); }
   log(`[${ccUp}] finalize immediate reads ${JSON.stringify(reads1)}; waiting ${Math.round(FINAL_WAIT_MS / 1000)}s for second stability round...`);
   await sleep(FINAL_WAIT_MS);
-  const ipB = await egressIp(pcr, 25);
+  const ipB = await egressIp(pcr, 20);
   const reads2 = [ipB];
-  for (let i = 0; i < 2; i++) { await sleep(1200); reads2.push(await egressIp(pcr, 18)); }
+  for (let i = 0; i < 2; i++) { await sleep(1200); reads2.push(await egressIp(pcr, 15)); }
   const stable = reads1.every(x => x === w.ip) && reads2.every(x => x === w.ip);
   log(`[${ccUp}] finalize second reads ${JSON.stringify(reads2)} stable=${stable}`);
   if (!stable) {
