@@ -26,10 +26,12 @@ const META = {
   jp: { cc: 'JP', query: 'Japan', uuid: process.env.UUID_JP || crypto.randomUUID() },
   us: { cc: 'US', query: 'United States', uuid: process.env.UUID_US || crypto.randomUUID() },
 };
-const DC_KEYWORDS = ['amazon', 'google', 'microsoft', 'azure', 'digitalocean', 'ovh', 'hetzner', 'vultr',
+// NOTE: "google" must not be here — Google Fiber (AS16591) is a consumer ISP and ip-api already
+// reports hosting=true for GCP anyway. Only veto when ip-api said hosting=false but the org is clearly cloud/colo.
+const DC_KEYWORDS = ['amazon', 'microsoft', 'azure', 'digitalocean', 'ovh', 'hetzner', 'vultr',
   'linode', 'akamai', 'cloudflare', 'oracle', 'alibaba', 'tencent', 'contabo', 'leaseweb', 'choopa',
   'm247', 'datacamp', 'packethub', 'cogent', 'gocodeit', '3xk', 'hostpapa', 'atlas networks', 'zenlayer',
-  'quadranet', 'hostwinds', 'colocation', 'datacenter', 'data center', 'server', 'vps', 'colo '];
+  'quadranet', 'hostwinds', 'colocation'];
 
 const args = process.argv.slice(2).filter(a => !a.startsWith('--'));
 const flags = new Set(process.argv.slice(2).filter(a => a.startsWith('--')));
