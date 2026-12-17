@@ -420,11 +420,7 @@ function pickWinner(passers) {
   return best;
 }
 
-async function finalizeCountry() {
-  const passers = loadResults().filter(r => r.verdict === 'pass');
-  const w = pickWinner(passers);
-  if (!w) { log(`[${CCUP}] FINALIZE no passers`); return null; }
-  log(`[${CCUP}] finalize id=${w.id} ip=${w.ip} mbps=${w.speed ? w.speed.mbps : '?'}`);
+async function finalizeOne(w) {
   await cleanup();
   await sleep(1000);
   const r = await createProxy(w.id);
@@ -469,6 +465,22 @@ async function finalizeCountry() {
   fs.writeFileSync(R(`final-public-${ACC}.json`), JSON.stringify(pub, null, 2));
   log(`[${CCUP}] FINAL ur_port=${finalRec.https_proxy_port} ip=${finalRec.exit_ip} isp=${finalRec.isp} city=${finalRec.city} mbps=${spd ? spd.mbps : '?'}`);
   return finalRec;
+}
+
+
+async function finalizeCountry() {
+  const passers = loadResults().filter(r => r.verdict === 'pass');
+  if (!passers.length) { log(`[${CCUP}] FINALIZE no passers`); return null; }
+  const sp = p => (p.speed && p.speed.mbps) || 0;
+  const sorted = [...passers].sort((a, b) => sp(b) - sp(a));
+  for (const w of sorted) {
+    log(`[${CCUP}] finalize try id=${w.id} ip=${w.ip} mbps=${w.speed ? w.speed.mbps : '?'}`);
+    const r = await finalizeOne(w);
+    if (r) return r;
+    log(`[${CCUP}] candidate ${w.id} failed, trying next passer`);
+  }
+  log(`[${CCUP}] FINALIZE all passers failed`);
+  return null;
 }
 
 (FINALIZE ? finalizeCountry() : screenCountry()).catch(e => { console.error('FATAL', e); process.exit(1); });
