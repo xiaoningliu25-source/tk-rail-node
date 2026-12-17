@@ -22,6 +22,17 @@ Environment:
 
 The document shape is `{"lines": {"<id>": {"uuid": "...", "path": "/ws-<id>", "ur_host": "...", "ur_port": 443}}}`.
 
+A line may instead name a landing host, in which case no UR edge is used:
+`{"uuid": "...", "path": "/cf-hk", "mode": "proxyip", "proxy_ip": "203.0.113.7"}`.
+Such a line dials the target directly, and for Cloudflare-fronted targets (or
+when the direct dial fails) passes the raw bytes to `proxy_ip:443`, so those
+targets exit from the landing host's IP.
+
+UDP is carried for DNS only: a VLESS command 2 to port 53 is answered over
+encrypted DoH (`1.1.1.1` -> `dns.google` -> `dns.quad9.net`, `DOH_URLS`
+overrides). Any other UDP target is closed with WebSocket code 1000 so the
+client falls back to TCP.
+
 ## Deploy
 
 Any Node runtime: install with `npm install`, start with `node index.js`.

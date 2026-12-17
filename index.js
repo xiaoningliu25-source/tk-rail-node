@@ -55,9 +55,27 @@
 // success at 4-6s) stays above the rate gate, so a wave does not
 // restart the fleet; only a sustained near-dead dial path does.
 // SELFHEAL_DEGRADE=0 restores the pre-revision watchdog exactly.
+//
+// 2026-12-17 UDP-53 revision. The relay only ever answered VLESS
+// command 1 and dropped command 2, so a phone client reached the entry
+// (204-286ms) but could not resolve a single name: pages failed while
+// ping worked. Added:
+//  - VLESS UDP (command 2), relayed for port 53 only as encrypted DoH
+//    (HTTPS application/dns-message): 1.1.1.1 -> dns.google ->
+//    dns.quad9.net, 4s each. Queries are framed by a 2-byte big-endian
+//    length prefix; answers are framed the same way, with the VLESS
+//    [0,0] version header on the first answer only. No plaintext DNS
+//    ever leaves the relay for this path.
+//  - any other UDP port (QUIC 443) is closed with WebSocket code 1000
+//    at once, so the client falls back to TCP instead of waiting.
+//  - optional per-line "mode": "proxyip" + "proxy_ip": ...: plain TCP
+//    to the target, falling back to a raw pass-through to proxy_ip:443
+//    (the landing trick the Pages worker uses), for lines with no UR
+//    edge. Lines without that mode behave exactly as before.
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
+const net = require('net');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
@@ -96,8 +114,12 @@ const WARM_POOL = envNum(process.env.WARM_POOL, 1) !== 0;
 const WARM_POOL_SIZE = Math.max(0, envNum(process.env.WARM_POOL_SIZE, 2));
 const WARM_MAX_AGE_MS = envNum(process.env.WARM_MAX_AGE_MS, 60 * 1000);
 const STARTED_AT = Date.now();
+// Encrypted DNS endpoints for the VLESS UDP-53 path, tried in order.
+const DOH_URLS = (process.env.DOH_URLS || 'https://1.1.1.1/dns-query,https://dns.google/dns-query,https://dns.quad9.net/dns-query')
+  .split(',').map((s) => s.trim()).filter(Boolean);
+const DOH_TIMEOUT_MS = envNum(process.env.DOH_TIMEOUT_MS, 4000);
 
-let LINES = {}; // path -> {uuidBuf, ur_host, ur_port}
+let LINES = {}; // path -> {uuidBuf, ur_host, ur_port, id, mode, proxy_ip}
 
 function uuidBytes(u) {
   const hex = String(u).replace(/-/g, '');
@@ -260,8 +282,14 @@ function fetchConfig(url, redirectsLeft) {
         const next = {};
         for (const [id, l] of Object.entries(cfg.lines || {})) {
           const ub = uuidBytes(l.uuid);
-          if (ub && l.path && l.ur_host && l.ur_port) {
-            next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+          if (!ub || !l.path) continue;
+          const mode = l.mode === 'proxyip' ? 'proxyip' : 'tcp';
+          const proxyIp = typeof l.proxy_ip === 'string' ? l.proxy_ip.trim() : '';
+          if (mode === 'proxyip') {
+            if (!proxyIp) continue;
+            next[l.path] = { uuidBuf: ub, id, mode, proxy_ip: proxyIp, ur_host: '', ur_port: 0 };
+          } else if (l.ur_host && l.ur_port) {
+            next[l.path] = { uuidBuf: ub, id, mode, proxy_ip: '', ur_host: l.ur_host, ur_port: l.ur_port };
           }
         }
         if (Object.keys(next).length) {
@@ -324,7 +352,7 @@ function warmEvict(key, entry) {
 }
 
 function warmRefill(line) {
-  if (!WARM_POOL || WARM_POOL_SIZE === 0) return;
+  if (!WARM_POOL || WARM_POOL_SIZE === 0 || !line.ur_host) return;
   const key = warmKey(line);
   let pool = warmPools.get(key);
   if (!pool) { pool = []; warmPools.set(key, pool); }
@@ -344,7 +372,7 @@ function warmRefill(line) {
 }
 
 function warmAcquire(line) {
-  if (!WARM_POOL || WARM_POOL_SIZE === 0) return null;
+  if (!WARM_POOL || WARM_POOL_SIZE === 0 || !line.ur_host) return null;
   const key = warmKey(line);
   const pool = warmPools.get(key);
   if (!pool) { warmRefill(line); return null; }
@@ -372,7 +400,7 @@ function warmAcquire(line) {
 // Drop pools whose line vanished or rotated, refill the rest.
 function warmSyncPools() {
   if (!WARM_POOL) return;
-  const live = new Set(Object.values(LINES).map(warmKey));
+  const live = new Set(Object.values(LINES).filter((l) => l.ur_host).map(warmKey));
   for (const [key, pool] of warmPools) {
     if (!live.has(key)) {
       for (const e of pool) if (e.sock) e.sock.destroy();
@@ -499,6 +527,144 @@ function dialViaProxy(line, host, port, cb, isProbe) {
   launch();
 }
 
+// Direct dial for "proxyip" lines (no UR edge): a plain TCP socket to
+// the target, with the landing host (proxy_ip:443) as the residential
+// path - the same trick the Pages worker uses. Two differences forced by
+// running on a general host instead of Cloudflare's edge:
+//  - from Cloudflare a direct dial to a Cloudflare-fronted target is
+//    refused, so the worker always ended up on the landing; from here it
+//    succeeds, so the connected peer address is checked against the
+//    published Cloudflare ranges and the landing is used deliberately.
+//    Without that, x.com / api.ipify.org would exit from this host's
+//    datacentre IP instead of the residential one.
+//  - the landing only forwards Cloudflare-fronted targets (measured:
+//    api.ipify.org -> landing's own IP, x.com 200, www.google.com TLS
+//    handshake failure), so non-Cloudflare traffic stays direct, exactly
+//    as it did from the edge.
+const CF_RANGES = [
+  '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+  '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+  '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+  '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+].map((cidr) => {
+  const [base, bits] = cidr.split('/');
+  return { base: base.split('.').reduce((n, o) => (n << 8) + Number(o), 0) >>> 0, bits: Number(bits) };
+});
+
+function normalizeIp(ip) {
+  if (!ip) return '';
+  return ip.startsWith('::ffff:') ? ip.slice(7) : ip;
+}
+
+function isCloudflareIp(ip) {
+  const v4 = normalizeIp(ip);
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(v4)) return false;
+  const n = v4.split('.').reduce((acc, o) => (acc << 8) + Number(o), 0) >>> 0;
+  return CF_RANGES.some((r) => {
+    const mask = r.bits === 0 ? 0 : (0xffffffff << (32 - r.bits)) >>> 0;
+    return ((n & mask) >>> 0) === ((r.base & mask) >>> 0);
+  });
+}
+
+function dialDirect(line, host, port, cb) {
+  const t0 = Date.now();
+  let done = false;
+  const finish = (err, sock, via) => {
+    if (done) return;
+    done = true;
+    if (sock) {
+      sock.setTimeout(0);
+      sock.removeAllListeners('timeout');
+      sock.removeAllListeners('error');
+    }
+    if (err) noteDialFailure(err.kind || 'error', Date.now() - t0);
+    else { noteDialSuccess(Date.now() - t0); console.log(`proxyip dial ok via ${via}`); }
+    cb(err, sock);
+  };
+  const dialOnce = (h, p, cb2) => {
+    let sock;
+    let settled = false;
+    const once = (err) => { if (settled) return; settled = true; cb2(err, sock); };
+    try { sock = net.connect({ host: h, port: p, autoSelectFamily: true }); }
+    catch (e) { return cb2(e); }
+    sock.setTimeout(DIAL_TIMEOUT_MS, () => {
+      sock.destroy();
+      const e = new Error(`timeout ${h}:${p}`);
+      e.kind = 'timeout';
+      once(e);
+    });
+    sock.once('connect', () => once(null));
+    sock.once('error', once);
+  };
+  const tryLanding = () => {
+    dialOnce(line.proxy_ip, 443, (err, sock) => {
+      if (!err) return finish(null, sock, `landing ${line.proxy_ip}:443`);
+      console.log(`landing ${line.proxy_ip}:443 failed (${err.message}), last resort direct`);
+      dialOnce(host, port, (err2, sock2) => (err2 ? finish(err2) : finish(null, sock2, 'direct (landing down)')));
+    });
+  };
+  dialOnce(host, port, (err, sock) => {
+    if (!err) {
+      const peer = normalizeIp(sock.remoteAddress);
+      if (!line.proxy_ip || !isCloudflareIp(peer)) return finish(null, sock, `direct ${host}:${port} (${peer})`);
+      // Cloudflare-fronted: the landing is what keeps the residential exit.
+      try { sock.destroy(); } catch {}
+      console.log(`target ${host} resolves to Cloudflare ${peer}: using landing ${line.proxy_ip}:443`);
+      return tryLanding();
+    }
+    if (!line.proxy_ip) return finish(err);
+    console.log(`direct dial to ${host}:${port} failed (${err.message}), trying landing ${line.proxy_ip}:443`);
+    tryLanding();
+  });
+}
+
+// --- VLESS UDP-53 -> encrypted DoH --------------------------------------
+// One DNS query = one HTTPS POST of application/dns-message. Endpoints
+// are tried in order with DOH_TIMEOUT_MS each; returning null means every
+// endpoint failed and the query is dropped (the UDP stream stays alive).
+// HTTPS is used directly (not the runtime's fetch) so this path depends on
+// nothing beyond the core https module the relay already uses for config.
+function dohFetch(url, dnsPacket) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const u = new URL(url);
+    const req = https.request({
+      hostname: u.hostname,
+      port: u.port || 443,
+      path: u.pathname + u.search,
+      method: 'POST',
+      servername: u.hostname,
+      headers: {
+        'content-type': 'application/dns-message',
+        'accept': 'application/dns-message',
+        'content-length': dnsPacket.length,
+        'user-agent': 'notes-sync',
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (d) => chunks.push(d));
+      res.on('end', () => { if (!settled) { settled = true; resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks) }); } });
+      res.on('error', (e) => { if (!settled) { settled = true; reject(e); } });
+    });
+    req.setTimeout(DOH_TIMEOUT_MS, () => { req.destroy(new Error('doh timeout')); });
+    req.on('error', (e) => { if (!settled) { settled = true; reject(e); } });
+    req.end(dnsPacket);
+  });
+}
+
+async function dohResolve(dnsPacket) {
+  for (const url of DOH_URLS) {
+    try {
+      const resp = await dohFetch(url, dnsPacket);
+      if (resp.status !== 200 || !resp.body.length) continue;
+      return resp.body;
+    } catch (err) {
+      // endpoint unreachable: try the next one
+    }
+  }
+  return null;
+}
+
 wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
@@ -507,56 +673,58 @@ wss.on('connection', (ws, req) => {
   let remote = null;
   let headerDone = false;
   let resumeTimer = null;
+  let mode = null; // 'tcp' | 'udp53'
+  let udpBuf = Buffer.alloc(0);
+  let udpFirstResponse = true;
+  let udpPumping = false;
 
   function fail() { try { ws.close(); } catch {} if (remote) remote.destroy(); }
+  function cleanClose(code, reason) { try { ws.close(code, reason); } catch {} }
 
-  ws.on('message', (data) => {
-    const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    if (headerDone) {
-      if (remote && remote.writable) {
-        if (!remote.write(chunk) && ws._socket) {
-          // Upstream is slower than the client: pause reads until drain.
-          try { ws._socket.pause(); } catch {}
-          remote.once('drain', () => { try { ws._socket.resume(); } catch {} });
-        }
+  // UDP-53 relay: datagrams arrive as 2-byte big-endian length prefixes
+  // (the first may ride in the same frame as the VLESS header). Answers go
+  // back as a 2-byte length plus the DNS message, with the VLESS [0,0]
+  // response header on the first answer only. Queries are pumped one at a
+  // time so answer order matches query order.
+  async function handleDns(dnsPacket) {
+    const ans = await dohResolve(dnsPacket);
+    if (!ans || ws.readyState !== ws.OPEN) return;
+    const head = udpFirstResponse ? 2 : 0;
+    const out = Buffer.alloc(head + 2 + ans.length);
+    if (udpFirstResponse) { out[0] = 0; out[1] = 0; udpFirstResponse = false; }
+    out.writeUInt16BE(ans.length, head);
+    ans.copy(out, head + 2);
+    try { ws.send(out); } catch {}
+  }
+
+  async function pumpUdp() {
+    if (udpPumping) return;
+    udpPumping = true;
+    try {
+      while (udpBuf.length >= 2) {
+        const pktLen = udpBuf.readUInt16BE(0);
+        if (pktLen === 0) { udpBuf = udpBuf.subarray(2); continue; }
+        if (udpBuf.length < 2 + pktLen) break;
+        const dnsPacket = udpBuf.subarray(2, 2 + pktLen);
+        udpBuf = udpBuf.subarray(2 + pktLen);
+        await handleDns(dnsPacket);
       }
-      return;
+      // Do not keep a large parent buffer alive through a slice view.
+      if (udpBuf.length) udpBuf = Buffer.from(udpBuf);
+    } finally {
+      udpPumping = false;
     }
-    buf = Buffer.concat([buf, chunk]);
-    if (buf.length > 65536) return fail(); // header never completes: drop
-    if (buf.length < 18) return;
-    if (buf[0] !== 0) return fail();
-    if (!buf.subarray(1, 17).equals(line.uuidBuf)) return fail();
-    const addonLen = buf[17];
-    const base = 18 + addonLen;
-    if (buf.length < base + 4) return;
-    const cmd = buf[base];
-    if (cmd !== 1) return fail(); // TCP only
-    const port = buf.readUInt16BE(base + 1);
-    const addrType = buf[base + 3];
-    let host, headerEnd;
-    if (addrType === 1) {
-      if (buf.length < base + 8) return;
-      host = [...buf.subarray(base + 4, base + 8)].join('.');
-      headerEnd = base + 8;
-    } else if (addrType === 2) {
-      if (buf.length < base + 5) return;
-      const len = buf[base + 4];
-      if (buf.length < base + 5 + len) return;
-      host = buf.subarray(base + 5, base + 5 + len).toString('utf8');
-      headerEnd = base + 5 + len;
-    } else if (addrType === 3) {
-      if (buf.length < base + 20) return;
-      const parts = [];
-      for (let i = 0; i < 8; i++) parts.push(buf.readUInt16BE(base + 4 + i * 2).toString(16));
-      host = parts.join(':');
-      headerEnd = base + 20;
-    } else return fail();
+  }
 
-    headerDone = true;
-    const rest = buf.subarray(headerEnd);
+  function enqueueUdp(bytes) {
+    if (bytes && bytes.length) udpBuf = Buffer.concat([udpBuf, bytes]);
+    pumpUdp().catch(() => {});
+  }
+
+  function startTcp(host, port, rest) {
+    mode = 'tcp';
     console.log('vless conn', line.id, '->', host + ':' + port);
-    dialViaProxy(line, host, port, (err, sock, proxyRest) => {
+    const onDial = (err, sock, proxyRest) => {
       if (err) return fail();
       console.log('dial ok', line.id);
       remote = sock;
@@ -583,7 +751,68 @@ wss.on('connection', (ws, req) => {
       });
       remote.on('error', fail);
       remote.on('close', () => { try { ws.close(); } catch {} });
-    });
+    };
+    if (line.mode === 'proxyip') dialDirect(line, host, port, onDial);
+    else dialViaProxy(line, host, port, onDial);
+  }
+
+  ws.on('message', (data) => {
+    const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    if (headerDone) {
+      if (mode === 'udp53') { enqueueUdp(chunk); return; }
+      if (remote && remote.writable) {
+        if (!remote.write(chunk) && ws._socket) {
+          // Upstream is slower than the client: pause reads until drain.
+          try { ws._socket.pause(); } catch {}
+          remote.once('drain', () => { try { ws._socket.resume(); } catch {} });
+        }
+      }
+      return;
+    }
+    buf = Buffer.concat([buf, chunk]);
+    if (buf.length > 65536) return fail(); // header never completes: drop
+    if (buf.length < 18) return;
+    if (buf[0] !== 0) return fail();
+    if (!buf.subarray(1, 17).equals(line.uuidBuf)) return fail();
+    const addonLen = buf[17];
+    const base = 18 + addonLen;
+    if (buf.length < base + 4) return;
+    const cmd = buf[base];
+    const port = buf.readUInt16BE(base + 1);
+    // UDP is relayed for DNS (53) only. Any other UDP target (QUIC 443,
+    // for instance) is refused cleanly and at once, so the client drops
+    // back to TCP instead of waiting on a relay that cannot carry it.
+    if (cmd === 2 && port !== 53) { cleanClose(1000, 'udp: dns only'); return; }
+    const addrType = buf[base + 3];
+    let host, headerEnd;
+    if (addrType === 1) {
+      if (buf.length < base + 8) return;
+      host = [...buf.subarray(base + 4, base + 8)].join('.');
+      headerEnd = base + 8;
+    } else if (addrType === 2) {
+      if (buf.length < base + 5) return;
+      const len = buf[base + 4];
+      if (buf.length < base + 5 + len) return;
+      host = buf.subarray(base + 5, base + 5 + len).toString('utf8');
+      headerEnd = base + 5 + len;
+    } else if (addrType === 3) {
+      if (buf.length < base + 20) return;
+      const parts = [];
+      for (let i = 0; i < 8; i++) parts.push(buf.readUInt16BE(base + 4 + i * 2).toString(16));
+      host = parts.join(':');
+      headerEnd = base + 20;
+    } else return fail();
+
+    headerDone = true;
+    const rest = buf.subarray(headerEnd);
+    if (cmd === 2) {
+      mode = 'udp53';
+      console.log('vless udp53', line.id, '->', host + ':' + port);
+      enqueueUdp(rest);
+      return;
+    }
+    if (cmd !== 1) return fail(); // unknown command
+    startTcp(host, port, rest);
   });
 
   ws.on('close', () => { if (resumeTimer) clearInterval(resumeTimer); if (remote) remote.destroy(); });
@@ -608,7 +837,7 @@ function selfProbeOnce() {
   const host = SELFPROBE_TARGET.slice(0, sep);
   const port = Number(SELFPROBE_TARGET.slice(sep + 1)) || 443;
   for (const line of lines) {
-    if (probeInFlight.has(line.id)) continue;
+    if (probeInFlight.has(line.id) || !line.ur_host) continue;
     // Idle gate: real traffic already feeds the watchdog; probes only
     // fill sample gaps on lines with no recent real dial.
     const lastReal = lastRealDialAt.get(line.id) || 0;
