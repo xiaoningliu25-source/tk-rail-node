@@ -256,6 +256,31 @@ async function enumerate() {
   })).sort((a, b) => a.tier - b.tier || b.est - a.est);
 }
 
+const HUB = new Set(['Ashburn', 'Santa Clara', 'San Jose', 'Fremont', 'Alviso', 'Los Angeles', 'Chicago', 'New York',
+  'Cedar Knolls', 'Buffalo', 'Seattle', 'Dallas', 'Phoenix', 'Virginia']);
+const cityOf = x => String(x.city || '').split(' (')[0];
+
+function order(list) {
+  const pri = (process.env.IDS_PRIORITY || '').split(',').map(s => s.trim()).filter(Boolean);
+  const byId = new Map(list.map(x => [x.client_id, x]));
+  const head = pri.map(id => byId.get(id) || { client_id: id, tier: 3, est: 0, family: '', city: '(priority)', region: '' });
+  const rest = list.filter(x => !pri.includes(x.client_id));
+  let tail;
+  if (cc === 'us') {
+    const t3 = rest.filter(x => x.tier === 3);
+    const good = t3.filter(x => !HUB.has(cityOf(x))).sort((a, b) => b.est - a.est);
+    const bad = t3.filter(x => HUB.has(cityOf(x))).sort((a, b) => b.est - a.est);
+    const t1 = rest.filter(x => x.tier === 1).sort((a, b) => b.est - a.est);
+    const other = rest.filter(x => x.tier !== 3 && x.tier !== 1);
+    tail = [...good, ...bad, ...t1, ...other];
+    log(`[${CCUP}] order: priority=${head.length} nonhub_t3=${good.length} hub_t3=${bad.length} t1=${t1.length} other=${other.length}`);
+  } else {
+    tail = [...rest].sort((a, b) => b.est - a.est);
+    log(`[${CCUP}] order: priority=${head.length} rest=${tail.length} by est desc`);
+  }
+  return [...head, ...tail];
+}
+
 async function getCandidates() {
   if (process.env.IDS_FILE && fs.existsSync(process.env.IDS_FILE)) {
     const lines = fs.readFileSync(process.env.IDS_FILE, 'utf8').split('\n').map(s => s.trim()).filter(Boolean);
@@ -269,7 +294,7 @@ async function getCandidates() {
   const list = await enumerate();
   fs.writeFileSync(R(`candidates-${cc}.json`), JSON.stringify(list), { mode: 0o600 });
   log(`[${CCUP}] enumerated ${list.length}`);
-  return list;
+  return order(list);
 }
 
 async function screenCountry() {
