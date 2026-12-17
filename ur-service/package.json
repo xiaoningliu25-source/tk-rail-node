@@ -1,0 +1,13 @@
+{
+  "name": "notes-service",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Small screening helper service.",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
