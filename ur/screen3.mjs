@@ -3,7 +3,7 @@
 // Runs inside the Altare sandbox (direct access to URnetwork dynamic proxy ports).
 //
 // usage: node screen3.mjs <cc> [--finalize]
-//   cc            hk | jp | us  (country to screen)
+//   cc            hk | jp | tw | sg | us  (country to screen)
 //   env:
 //     ACC=<account key in creds.json>   (default: cc)
 //     MAX=<max candidates to test>      (default 40)
@@ -29,6 +29,8 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const META = {
   hk: { cc: 'HK', query: 'Hong Kong' },
   jp: { cc: 'JP', query: 'Japan' },
+  tw: { cc: 'TW', query: 'Taiwan' },
+  sg: { cc: 'SG', query: 'Singapore' },
   us: { cc: 'US', query: 'United States' },
 };
 const DC_KEYWORDS = ['amazon', 'microsoft', 'azure', 'digitalocean', 'ovh', 'hetzner', 'vultr',
