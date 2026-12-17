@@ -289,6 +289,12 @@ async function enumerate(key, query) {
 }
 
 async function getCandidates(cc, key) {
+  // IDS_FILE: plain text, one client_id per line, in screening order
+  if (process.env.IDS_FILE && fs.existsSync(process.env.IDS_FILE)) {
+    const ids = fs.readFileSync(process.env.IDS_FILE, 'utf8').split('\n').map(s => s.trim()).filter(Boolean);
+    log(`[${cc.toUpperCase()}] IDS_FILE ${ids.length} ids`);
+    return ids.map(id => ({ client_id: id, tier: 3, est: 0, family: 'v4-only', city: '', region: '', country: 'United States' }));
+  }
   const p = `${DIR}/candidates-${cc}.json`;
   if (process.env.SKIP_ENUM && fs.existsSync(p)) {
     return JSON.parse(fs.readFileSync(p, 'utf8'));
