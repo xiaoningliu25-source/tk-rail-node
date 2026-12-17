@@ -300,7 +300,10 @@ async function getCandidates() {
 }
 
 async function screenCountry() {
-  const cands = await getCandidates();
+  const SKIP = Number(process.env.SKIP || 0);
+  const all = await getCandidates();
+  const cands = SKIP > 0 ? all.slice(SKIP) : all;
+  if (SKIP > 0) log(`[${CCUP}] SKIP=${SKIP} -> considering ${cands.length} of ${all.length}`);
   const prev = loadResults();
   const testedIds = new Set(prev.map(r => r.id));
   let passers = prev.filter(r => r.verdict === 'pass');
