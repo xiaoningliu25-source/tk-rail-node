@@ -432,6 +432,10 @@ function publicJob(st) {
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   try {
+    if (u.pathname !== '/' && JOB_KEY) {
+      const given = req.headers['x-job-key'] || u.searchParams.get('k') || '';
+      if (given !== JOB_KEY) return send(res, 401, { error: 'unauthorized' });
+    }
     if (req.method === 'GET' && u.pathname === '/') return send(res, 200, 'notes-service ok\n');
     if (req.method === 'GET' && u.pathname === '/env') {
       const v = await curl(['--version'], 5);
@@ -484,4 +488,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 const PORT = Number(process.env.PORT || 3000);
+const JOB_KEY = process.env.JOB_KEY || '';
 server.listen(PORT, '0.0.0.0', () => console.log('notes-service listening on', PORT));
